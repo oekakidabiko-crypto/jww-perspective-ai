@@ -1,0 +1,177 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>JWW | 非公開ローカル3D閲覧</title><style>
+*{box-sizing:border-box}body{margin:0;display:flex;flex-direction:column;height:100dvh;background:#18242d;color:#eef4f6;font:14px system-ui,sans-serif}header{display:flex;align-items:center;gap:12px;padding:10px 14px;flex-wrap:wrap}b{font-size:16px}#revision{color:#bdcbd4;font-size:12px;margin-right:auto}a{color:#d4ebff}button{font:inherit;border:1px solid #647581;background:#273943;color:white;border-radius:6px;padding:8px 12px;cursor:pointer}button:hover,button[aria-pressed=true]{background:#426273}button:disabled{opacity:.55}#refresh{background:#eaf2f6;color:#162b37}#views{padding:0 14px 8px;display:flex;flex-wrap:wrap;gap:5px}#views[hidden]{display:none}main{position:relative;flex:1;min-height:0}canvas{width:100%;height:100%;display:block;touch-action:none}footer{padding:8px 14px;font-size:12px;color:#c4d3dc;min-height:32px}#status{color:#ecf4f8}#status.error{color:#ffbb9f}
+</style></head><body><header><b>図面3Dビューア｜ローカル</b><span id="revision">読込中</span><button id="viewToggle" aria-expanded="false">視点変更</button><button id="explore" aria-pressed="false">ドローン探索</button><button id="exteriorOnly" aria-pressed="true" title="内観の面を非表示にする">外観のみ</button><button id="backgroundToggle" aria-pressed="true" title="背景色と外構・周辺を表示する">背景</button><button id="refresh">更新（JSON読込）</button><input id="localFile" type="file" accept=".json,application/json" hidden><button id="exportPng" disabled title="画面の操作ボタンを含めずに保存">今の角度をPNG保存</button><button id="help">AI仕様を保存</button></header><div id="views" hidden><button data-view="persp">鳥瞰</button><button data-view="north">北</button><button data-view="east">東</button><button data-view="south">南</button><button data-view="west">西</button><button data-view="top">上面</button><button id="fitAll">敷地全体</button><button id="fitB">建物全体</button><button id="interior" aria-pressed="false" hidden>内観俯瞰</button></div><div style="padding:5px 14px;background:#fff4dc;color:#734c17;font-size:12px;max-height:90px;overflow:auto">概略パース・未確定事項：__NOTICE_PLACEHOLDER__</div><main><canvas id="canvas" aria-label="建築3Dモデル"></canvas></main><footer><span id="status" role="status">読込中</span>　<span id="hint">ドラッグ：回転 ／ ホイール：拡大縮小</span></footer><script id="localModel" type="application/json">__MODEL_PLACEHOLDER__</script><script>// Local files only; never fetch, upload, or execute imported JSON.
+let localSequence=0;
+async function loadModel(){
+ const file=document.getElementById('localFile').files[0];
+ if(!file){const obj=JSON.parse(document.getElementById('localModel').textContent);return {revision:obj.revision,model:obj.model};}
+ if(file.size>32*1024*1024)throw Error('ファイル上限32MB');
+ const input=JSON.parse(await file.text());const model=input.model??input;return {revision:'local-'+String(++localSequence).padStart(6,'0'),model};
+}
+document.getElementById('help').onclick=()=>{const blob=new Blob([JSON.stringify({"name":"JW-PERS 納品ビューア","version":"v0.3.22-web-trial","purpose":"概略3Dをオフライン閲覧する。設計・施工図面の代用不可。","controls":["ドラッグで回転","ホイールで拡大縮小","ドローン探索","外観のみ・背景切替"],"storage":"このHTMLにモデルを内包。外部API不要。"},null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='JWW_SPEC.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);};
+
+function bindRefresh(refresh){const input=document.getElementById("localFile");document.getElementById("refresh").onclick=()=>input.click();input.onchange=()=>{if(input.files.length)refresh()};}
+function refreshDone(){document.getElementById("localFile").value="";}
+
+'use strict';
+let interiorCut=false, exteriorOnly=true, backgroundVisible=true;
+const isSite=f=>f.source?.scope==='site'||f.layer==='site'||f.layer==='context';
+const visibleFace=f=>((backgroundVisible&&siteVisible)||!isSite(f))&&(!exteriorOnly||interiorCut||f.layer!=='interior')&&(!interiorCut||f.layer!=='shell'||['floor','column'].includes(f.finish))&&(!interiorCut||f.finish!=='ceiling');
+const isGround=f=>isSite(f)&&f.layer!=='context';
+const $=id=>document.getElementById(id), canvas=$('canvas'), gl=canvas.getContext('webgl',{antialias:true,preserveDrawingBuffer:true});
+const ctx=gl?null:canvas.getContext('2d'); let projected=[];
+const V=(a,b,c)=>[a,b,c], sub=(a,b)=>a.map((v,i)=>v-b[i]), add=(a,b)=>a.map((v,i)=>v+b[i]), mul=(a,s)=>a.map(v=>v*s), dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0), cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]], norm=a=>mul(a,1/(Math.hypot(...a)||1)), mid=(a,b)=>mul(add(a,b),.5), dist=(a,b)=>Math.hypot(...sub(a,b));
+let siteVisible=true;let provenance=null;let faces=[],selected=-1, seq=1, history=[], files={}, camera={az:.72,el:.45,r:19}, center=[0,3,0], custom={}, textures=new Map();
+const vs=`attribute vec3 p;attribute vec2 uv;uniform mat4 mvp;varying vec2 tex;void main(){gl_Position=mvp*vec4(p,1.);tex=uv;}`;
+const fs=`precision mediump float;varying vec2 tex;uniform vec3 color;uniform sampler2D img;uniform float useTex;uniform float light;void main(){vec3 base=mix(vec3(1.),texture2D(img,tex).rgb,useTex)*color;gl_FragColor=vec4(base*light,1.);}`;
+let loc={},buf;function shader(type,src){let s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s}if(gl){let program=gl.createProgram();gl.attachShader(program,shader(gl.VERTEX_SHADER,vs));gl.attachShader(program,shader(gl.FRAGMENT_SHADER,fs));gl.linkProgram(program);if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));gl.useProgram(program);
+loc={};for(let n of ['p','uv'])loc[n]=gl.getAttribLocation(program,n);for(let n of ['mvp','color','img','useTex','light'])loc[n]=gl.getUniformLocation(program,n);buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.enableVertexAttribArray(loc.p);gl.enableVertexAttribArray(loc.uv);gl.vertexAttribPointer(loc.p,3,gl.FLOAT,false,20,0);gl.vertexAttribPointer(loc.uv,2,gl.FLOAT,false,20,12);gl.enable(gl.DEPTH_TEST);gl.uniform1i(loc.img,0);}
+function texFrom(src){if(!gl)return src;if((src.width&(src.width-1))||(src.height&(src.height-1))){const x=document.createElement('canvas');x.width=2**Math.ceil(Math.log2(src.width));x.height=2**Math.ceil(Math.log2(src.height));x.getContext('2d').drawImage(src,0,0,x.width,x.height);src=x;}let t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,src);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.REPEAT);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);gl.generateMipmap(gl.TEXTURE_2D);return t}
+function pattern(kind){let c=document.createElement('canvas');c.width=c.height=256;let x=c.getContext('2d');x.fillStyle='#ffffff';x.fillRect(0,0,256,256);if(kind==='wood'){for(let i=0;i<32;i++){x.fillStyle=`rgba(70,45,20,${.03+(i%7)*.018})`;x.fillRect(i*8,0,3+(i%4),256)}for(let i=0;i<4;i++){x.fillStyle='#b3aaa0';x.fillRect(i*64,0,2,256)}}if(kind==='siding'){for(let i=0;i<8;i++){x.fillStyle='#aaa';x.fillRect(0,i*32,256,2);x.fillStyle='#ddd';x.fillRect(0,i*32+2,256,3)}}if(kind==='tile'){x.fillStyle='#aaa';for(let y=0;y<4;y++){x.fillRect(0,y*64,256,2);for(let i=0;i<4;i++)x.fillRect((i*64+(y%2)*32)%256,y*64,2,64)}}return texFrom(c)}for(let k of ['solid','wood','siding','tile'])textures.set(k,pattern(k));
+function hex(s){return [1,3,5].map(i=>parseInt(s.slice(i,i+2),16)/255)}
+function mm(a,b){let o=[];for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s}return o}
+function matrix(){let {az,el,r}=camera,eye=add(center,[r*Math.cos(el)*Math.sin(az),r*Math.sin(el),r*Math.cos(el)*Math.cos(az)]),z=norm(sub(eye,center)),x=norm(cross([0,1,0],z)),y=cross(z,x),view=[x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-dot(x,eye),-dot(y,eye),-dot(z,eye),1],f=1/Math.tan(Math.PI/7),a=canvas.width/canvas.height,near=.05,far=1000,proj=[f/a,0,0,0,0,f,0,0,0,0,(far+near)/(near-far),-1,0,0,2*far*near/(near-far),0];if(camera.ortho){let q=Math.max(.1,r*Math.tan(Math.PI/7));proj=[1/(q*a),0,0,0,0,1/q,0,0,0,0,-2/(far-near),0,0,0,-(far+near)/(far-near),1]}return mm(proj,view)}
+function finishUV(f,p,U,V,N){let d=sub(p,f.pts[0]),x=dot(d,U),y=dot(d,V);if(f.repeatUV&&Math.abs(N[1])<.05){x=Math.abs(N[0])>.7?p[2]:p[0];y=-p[1]}let a=f.rotation*Math.PI/180;return [(x*Math.cos(a)-y*Math.sin(a))/((f.repeatUV?.[0]??f.repeat)/1000),(x*Math.sin(a)+y*Math.cos(a))/((f.repeatUV?.[1]??f.repeat)/1000)]}
+function drawFace(f,pick,i){let p=f.pts,U=norm(sub(p[1],p[0])),N=norm(cross(sub(p[1],p[0]),sub(p[2],p[0]))),V=cross(N,U),indices=p.length===4?[0,1,2,0,2,3]:[0,1,2],data=[];for(let j of indices)data.push(...p[j],...finishUV(f,p[j],U,V,N));gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STREAM_DRAW);let color=pick?[(i+1&255)/255,((i+1>>8)&255)/255,((i+1>>16)&255)/255]:hex(f.color);if(!pick&&f.id===selected)color=color.map((v,j)=>v*.7+[.08,.22,.3][j]);gl.uniform3fv(loc.color,color);let t=textures.get(f.kind==='custom'?f.customId:f.kind)||textures.get('solid');gl.bindTexture(gl.TEXTURE_2D,t);gl.uniform1f(loc.useTex,pick||f.kind==='solid'?0:1);let n=norm(cross(sub(p[1],p[0]),sub(p[2],p[0])));gl.uniform1f(loc.light,pick?1:.67+.33*Math.abs(dot(n,norm([.4,.85,.3]))));gl.drawArrays(gl.TRIANGLES,0,indices.length)}
+// Canvas2D fallback: same triangle topology, camera and material UV as WebGL.
+// Clip in homogeneous coordinates, interpolate NDC depth and perspective-correct UV.
+const depthTextureCache=new WeakMap();
+function depthTexture(src){if(!src)return null;let x=depthTextureCache.get(src);if(!x){x=[src.getContext('2d').getImageData(0,0,src.width,src.height)];let c=src;while(c.width>1||c.height>1){let n=document.createElement('canvas');n.width=Math.max(1,c.width>>1);n.height=Math.max(1,c.height>>1);let ctx=n.getContext('2d');ctx.imageSmoothingEnabled=true;ctx.drawImage(c,0,0,n.width,n.height);x.push(ctx.getImageData(0,0,n.width,n.height));c=n}depthTextureCache.set(src,x)}return x}
+function clipDepthPolygon(poly){
+ for(const plane of [v=>v[3]+v[0],v=>v[3]-v[0],v=>v[3]+v[1],v=>v[3]-v[1],v=>v[3]+v[2],v=>v[3]-v[2]]){
+  if(!poly.length)break;let out=[],a=poly.at(-1),da=plane(a);for(const b of poly){let db=plane(b);if((da>=0)!==(db>=0)){let t=da/(da-db);out.push(a.map((x,i)=>x+t*(b[i]-x)))}if(db>=0)out.push(b);a=b;da=db}poly=out;
+ }return poly;
+}
+// Explicit drawing-layer priorities ONLY resolve coincident depth, never hide nearer surfaces.
+function depthTie(f){if(f.source?.openingId!==undefined)return 10;if(f.layer==='site')return ({paving:1,grass:2,parking:3,marking:4}[f.finish]??0);return ({floor:1,interior_floor:2,room_floor:3,glass:5,frame:6,door:6}[f.finish]??0)}
+function rasterDepth(facesIn,m,w,h,textureMap,highlight=-1,background=[217,232,242]){
+ const data=new Uint8ClampedArray(w*h*4),depth=new Float64Array(w*h),owner=new Int32Array(w*h),priority=new Int16Array(w*h);depth.fill(Infinity);owner.fill(-1);
+ for(let i=0;i<data.length;i+=4){data[i]=background[0];data[i+1]=background[1];data[i+2]=background[2];data[i+3]=255}
+ const light=norm([.4,.85,.3]), edge=(a,b,x,y)=>(b[0]-a[0])*(y-a[1])-(b[1]-a[1])*(x-a[0]);
+ function triangle(a,b,c,f,idx,rgb,tex,rank){
+  let area=edge(a,b,c[0],c[1]);if(Math.abs(area)<1e-9)return;if(area<0){[b,c]=[c,b];area=-area}
+  if(tex){const base=tex[0],den=(a[3]+b[3]+c[3])/3, u0=(a[4]+b[4]+c[4])/(3*den),v0=(a[5]+b[5]+c[5])/(3*den), dux=( (c[1]-b[1])*(a[4]-u0*a[3])+(a[1]-c[1])*(b[4]-u0*b[3])+(b[1]-a[1])*(c[4]-u0*c[3]) )/(area*den), duy=((b[0]-c[0])*(a[4]-u0*a[3])+(c[0]-a[0])*(b[4]-u0*b[3])+(a[0]-b[0])*(c[4]-u0*c[3]))/(area*den),dvx=((c[1]-b[1])*(a[5]-v0*a[3])+(a[1]-c[1])*(b[5]-v0*b[3])+(b[1]-a[1])*(c[5]-v0*c[3]))/(area*den),dvy=((b[0]-c[0])*(a[5]-v0*a[3])+(c[0]-a[0])*(b[5]-v0*b[3])+(a[0]-b[0])*(c[5]-v0*c[3]))/(area*den);const rho=Math.max(Math.hypot(dux*base.width,dvx*base.height),Math.hypot(duy*base.width,dvy*base.height),1);tex=tex[Math.min(tex.length-1,Math.floor(Math.log2(rho)))];}
+  const xmin=Math.max(0,Math.ceil(Math.min(a[0],b[0],c[0])-.5)),xmax=Math.min(w-1,Math.floor(Math.max(a[0],b[0],c[0])-.5)),ymin=Math.max(0,Math.ceil(Math.min(a[1],b[1],c[1])-.5)),ymax=Math.min(h-1,Math.floor(Math.max(a[1],b[1],c[1])-.5));
+  for(let y=ymin;y<=ymax;y++)for(let x=xmin;x<=xmax;x++){
+   let u=edge(b,c,x+.5,y+.5)/area,v=edge(c,a,x+.5,y+.5)/area,t=1-u-v;if(u< -1e-10||v< -1e-10||t< -1e-10)continue;
+   let z=u*a[2]+v*b[2]+t*c[2],i=y*w+x,delta=z-depth[i];if(delta>1e-10||(Math.abs(delta)<=1e-10&&rank<=priority[i]))continue;
+   depth[i]=z;priority[i]=rank;owner[i]=idx;let r=rgb[0],g=rgb[1],bl=rgb[2];
+   if(tex){let inv=u*a[3]+v*b[3]+t*c[3],s=(u*a[4]+v*b[4]+t*c[4])/inv,k=(u*a[5]+v*b[5]+t*c[5])/inv;let tx=Math.min(tex.width-1,Math.floor((s-Math.floor(s))*tex.width)),ty=Math.min(tex.height-1,Math.floor((k-Math.floor(k))*tex.height)),j=(ty*tex.width+tx)*4;r*=tex.data[j]/255;g*=tex.data[j+1]/255;bl*=tex.data[j+2]/255;}
+   let j=i*4;data[j]=r;data[j+1]=g;data[j+2]=bl;
+  }
+ }
+ for(let idx=0;idx<facesIn.length;idx++){
+  const f=facesIn[idx],p=f.pts,U=norm(sub(p[1],p[0])),N=norm(cross(sub(p[1],p[0]),sub(p[2],p[0]))),V=cross(N,U),shade=.67+.33*Math.abs(dot(N,light));let rgb=hex(f.color);if(f.id===highlight)rgb=rgb.map((v,j)=>v*.7+[.08,.22,.3][j]);rgb=rgb.map(v=>255*v*shade);
+  let tex=f.kind==='solid'?null:depthTexture(textureMap.get(f.kind==='custom'?f.customId:f.kind));
+  let q=p.map(p=>{let a=[0,1,2,3].map(i=>m[i]*p[0]+m[i+4]*p[1]+m[i+8]*p[2]+m[i+12]);return [...a,...finishUV(f,p,U,V,N)]});
+  for(const ids of p.length===4?[[0,1,2],[0,2,3]]:[[0,1,2]]){
+   let poly=clipDepthPolygon(ids.map(i=>q[i]));if(poly.length<3)continue;
+   poly=poly.map(v=>{let iw=1/v[3];return [(v[0]*iw+1)*w/2,(1-v[1]*iw)*h/2,v[2]*iw,iw,v[4]*iw,v[5]*iw]});
+   for(let j=1;j<poly.length-1;j++)triangle(poly[0],poly[j],poly[j+1],f,idx,rgb,tex,depthTie(f));
+  }
+ }return {data,depth,owner};
+}
+let depthCanvas=null;
+function drawSoftware(full=false){const w=canvas.width,h=canvas.height,scale=full?1:Math.min(1,Math.sqrt(1200000/(w*h))),rw=Math.max(1,Math.floor(w*scale)),rh=Math.max(1,Math.floor(h*scale));const result=rasterDepth(faces.filter(visibleFace),matrix(),rw,rh,textures,selected,backgroundVisible?[217,232,242]:[240,240,240]);const image=new ImageData(result.data,rw,rh);if(rw===w&&rh===h){ctx.putImageData(image,0,0)}else{depthCanvas??=document.createElement('canvas');depthCanvas.width=rw;depthCanvas.height=rh;depthCanvas.getContext('2d').putImageData(image,0,0);ctx.drawImage(depthCanvas,0,0,w,h)} }
+
+function draw(pick=false,size=null){let rect=canvas.getBoundingClientRect(),dpr=Math.min(devicePixelRatio||1,2),w=Math.max(1,Math.round(rect.width*dpr)),h=Math.max(1,Math.round(rect.height*dpr));if(size)[w,h]=size;if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}if(!gl){drawSoftware(!!size);return}gl.viewport(0,0,w,h);gl.clearColor(...(pick?[0,0,0,1]:(backgroundVisible?[.85,.91,.95,1]:[.94,.94,.94,1])));gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.uniformMatrix4fv(loc.mvp,false,new Float32Array(matrix()));faces.forEach((f,i)=>{if(visibleFace(f))drawFace(f,pick,i)});}
+function fitView(includeSite){
+ const p=faces.filter(f=>(includeSite||!isSite(f))&&visibleFace(f)).flatMap(f=>f.pts);
+ if(!p.length)return;
+ const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
+ for(const v of p)for(let i=0;i<3;i++){lo[i]=Math.min(lo[i],v[i]);hi[i]=Math.max(hi[i],v[i]);}
+ center=lo.map((v,i)=>(v+hi[i])/2);
+ const {az,el,ortho}=camera,z=[Math.cos(el)*Math.sin(az),Math.sin(el),Math.cos(el)*Math.cos(az)];
+ const x=norm(cross([0,1,0],z)),y=cross(z,x);
+ const aspect=Math.max(1,canvas.clientWidth)/Math.max(1,canvas.clientHeight);
+ const half=Math.tan(Math.PI/7)*0.84;
+ let distance=2;
+ for(const v of p){
+  const q=sub(v,center),depth=dot(q,z);
+  const needed=Math.max(Math.abs(dot(q,x))/(half*aspect),Math.abs(dot(q,y))/half);
+  distance=Math.max(distance,ortho?needed:needed+depth,depth+0.1);
+ }
+ camera.r=distance;draw();
+}
+function loadTexture(id,url){return new Promise((resolve,reject)=>{let im=new Image();im.onload=()=>{let c=document.createElement('canvas');c.width=c.height=512;c.getContext('2d').drawImage(im,0,0,512,512);textures.set(id,texFrom(c));resolve()};im.onerror=reject;im.src=url})}
+for(let b of document.querySelectorAll('[data-view]'))b.onclick=()=>{let v=b.dataset.view;camera.az={persp:.72,south:0,north:Math.PI,east:Math.PI/2,west:-Math.PI/2,top:0}[v];camera.el=v==='top'?Math.PI/2-1e-6:v==='persp'?.45:0;camera.ortho=v!=='persp';fitView(siteVisible)};
+// Same bounded container-level checks as texture_validation.py. No full pixel decode.
+function validateTexture(u){
+ const MAX=4*1024*1024;if(typeof u!=='string'||u.length>4*Math.ceil(MAX/3)+32)throw Error('素材容量');
+ const m=/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(u);if(!m||m[0]!==u)throw Error('素材形式');
+ const raw=atob(m[2]);if(raw.length>MAX||btoa(raw)!==m[2])throw Error('素材符号');const b=Uint8Array.from(raw,x=>x.charCodeAt(0)),n=b.length,d=new DataView(b.buffer);
+ const str=(i,k)=>String.fromCharCode(...b.subarray(i,i+k)), be=i=>d.getUint32(i),le=i=>d.getUint32(i,true), u24=i=>b[i]+256*b[i+1]+65536*b[i+2];let w=0,h=0;
+ if(m[1]==='png'){
+  if(n<8||str(0,8)!=='\x89PNG\r\n\x1a\n')throw Error('PNG signature');let i=8,idat=false,done=false;
+  const table=Array.from({length:256},(_,v)=>{for(let k=0;k<8;k++)v=(v>>>1)^((v&1)?0xedb88320:0);return v>>>0});
+  while(i+12<=n){const size=be(i),typ=str(i+4,4),end=i+12+size;if(end>n)throw Error('PNG chunk');let crc=0xffffffff;for(let k=i+4;k<end-4;k++)crc=(crc>>>8)^table[(crc^b[k])&255];if(((crc^0xffffffff)>>>0)!==be(end-4))throw Error('PNG CRC');
+   if(i===8){if(typ!=='IHDR'||size!==13)throw Error('PNG IHDR');w=be(i+8);h=be(i+12)}if(typ==='IDAT')idat=true;if(typ==='IEND'){if(size||end!==n||!idat)throw Error('PNG end');done=true;break}i=end;
+  }if(!done)throw Error('PNG truncated');
+ }else if(m[1]==='jpeg'){
+  if(n<4||b[0]!==255||b[1]!==216||b[n-2]!==255||b[n-1]!==217)throw Error('JPEG signature');let i=2,done=false;
+  while(i<n-2){if(b[i]!==255)throw Error('JPEG marker');while(i<n&&b[i]===255)i++;if(i+2>=n)throw Error('JPEG truncated');const mark=b[i++],size=d.getUint16(i);if(size<2||i+size>n-2)throw Error('JPEG segment');if([0xc0,0xc1,0xc2].includes(mark)){if(size<8)throw Error('JPEG SOF');h=d.getUint16(i+3);w=d.getUint16(i+5)}if(mark===0xda){if(!w||!h||i+size>=n-2)throw Error('JPEG SOS');done=true;break}i+=size}if(!done)throw Error('JPEG no scan');
+ }else{
+  if(n<20||str(0,4)!=='RIFF'||str(8,4)!=='WEBP'||le(4)!==n-8)throw Error('WebP signature');let i=12,canvas=null,image=null;
+  while(i+8<=n){const typ=str(i,4),size=le(i+4),j=i+8,end=j+size+size%2;if(end>n)throw Error('WebP chunk');if(typ==='VP8X'){if(size!==10||(b[j]&2))throw Error('WebP animation/VP8X');canvas=[1+u24(j+4),1+u24(j+7)]}else if(typ==='VP8 '){if(size<10||(b[j]&1)||str(j+3,3)!=='\x9d\x01\x2a')throw Error('WebP VP8');image=[d.getUint16(j+6,true)&0x3fff,d.getUint16(j+8,true)&0x3fff]}else if(typ==='VP8L'){if(size<5||b[j]!==0x2f)throw Error('WebP VP8L');const bits=le(j+1);image=[1+(bits&0x3fff),1+((bits>>>14)&0x3fff)]}else if(['ANIM','ANMF'].includes(typ))throw Error('WebP animation');i=end}if(i!==n||!image||(canvas&&canvas.some((v,k)=>v!==image[k])))throw Error('WebP incomplete');[w,h]=image;
+ }if(!(w>0&&w<=4096&&h>0&&h<=4096))throw Error('素材寸法');return n;
+}
+
+function validateModel(m){
+ const num=n=>typeof n==='number'&&Number.isFinite(n), vec=v=>Array.isArray(v)&&v.length===3&&v.every(num);
+ if(!m||!Array.isArray(m.faces)||!m.faces.length||m.faces.length>10000||!vec(m.center)||!m.camera||!['az','el','r'].every(k=>num(m.camera[k]))||m.camera.r<=0)throw Error('モデル形式');
+ const custom=Object.prototype.hasOwnProperty.call(m,"custom")?m.custom:{};if(!custom||typeof custom!=='object'||Array.isArray(custom))throw Error('素材形式');
+ for(const k of Object.keys(custom))if(['solid','wood','siding','tile'].includes(k))throw Error('素材ID衝突');
+ let total=0;for(const url of Object.values(custom)){total+=validateTexture(url);if(total>16*1024*1024)throw Error('素材合計容量');}
+ const ids=new Set();for(const f of m.faces){
+ if(!f||!Number.isSafeInteger(f.id)||ids.has(f.id)||typeof f.name!=='string'||!Array.isArray(f.pts)||![3,4].includes(f.pts.length)||!f.pts.every(vec)||typeof f.color!=='string'||!/^#[0-9a-fA-F]{6}$/.test(f.color)||!['solid','wood','siding','tile','custom'].includes(f.kind)||!num(f.repeat)||f.repeat<=0||!num(f.rotation)|| (f.kind==='custom'&&(typeof f.customId!=='string'||!Object.prototype.hasOwnProperty.call(custom,f.customId))))throw Error('面データが不正');if(f.repeatUV!==undefined&&(!Array.isArray(f.repeatUV)||f.repeatUV.length!==2||!f.repeatUV.every(v=>num(v)&&v>0)))throw Error('素材寸法');ids.add(f.id);
+ }
+ return {...m,custom};
+}
+
+function geometryKey(m){return JSON.stringify(m.faces.map(f=>[f.id,f.pts]));}
+function modelLabel(m){return m.faces.some(f=>f.layer==='interior')?'内観レイヤーあり':'基本モデル';}
+
+let revision=null, currentGeometry=null, exploring=false, drag=null;
+function message(s,error=false){$('status').textContent=s;$('status').classList.toggle('error',error)}
+function cameraEye(){return add(center,[camera.r*Math.cos(camera.el)*Math.sin(camera.az),camera.r*Math.sin(camera.el),camera.r*Math.cos(camera.el)*Math.cos(camera.az)])}
+function setExteriorOnly(on){exteriorOnly=!!on&&faces.some(f=>!isSite(f)&&f.layer!=='interior');$('exteriorOnly').setAttribute('aria-pressed',String(exteriorOnly));}
+function setBackground(on){backgroundVisible=!!on;$('backgroundToggle').setAttribute('aria-pressed',String(backgroundVisible));}
+function setCut(on){interiorCut=on;$('interior').setAttribute('aria-pressed',String(on));}
+function setExplore(on){if(on===exploring)return;if(on){setCut(false);setExteriorOnly(false);}else setExteriorOnly(true);exploring=on;$('explore').setAttribute('aria-pressed',String(on));if(on){const eye=cameraEye();camera.ortho=false;camera.el=0;camera.r=1;center=[eye[0]-Math.sin(camera.az),eye[1],eye[2]-Math.cos(camera.az)];}else{fitView(true)}$('hint').textContent=on?'ドラッグ：見回し ／ WASD・矢印：移動 ／ Q・E：上下 ／ Shift：高速（衝突判定なし）':'ドラッグ：回転 ／ ホイール：拡大縮小';draw()}
+$('viewToggle').onclick=()=>{const v=$('views');v.hidden=!v.hidden;$('viewToggle').setAttribute('aria-expanded',String(!v.hidden))};$('explore').onclick=()=>setExplore(!exploring);
+$('exteriorOnly').onclick=()=>{if(interiorCut)setCut(false);setExteriorOnly(!exteriorOnly);draw()};$('backgroundToggle').onclick=()=>{setBackground(!backgroundVisible);draw()};
+for(const b of document.querySelectorAll('[data-view]')){const old=b.onclick;b.onclick=()=>{setExplore(false);setCut(false);old()}}
+$('fitAll').onclick=()=>{setExplore(false);setCut(false);setExteriorOnly(true);setBackground(true);siteVisible=true;fitView(true)};$('fitB').onclick=()=>{setExplore(false);setCut(false);setExteriorOnly(true);siteVisible=false;fitView(false)};
+$('interior').onclick=()=>{setExplore(false);setCut(!interiorCut);setExteriorOnly(!interiorCut);siteVisible=false;camera.ortho=true;camera.az=.72;camera.el=.95;fitView(false)};
+canvas.onpointerdown=e=>{drag={x:e.clientX,y:e.clientY,az:camera.az,el:camera.el,eye:cameraEye()};canvas.setPointerCapture(e.pointerId)};
+canvas.onpointermove=e=>{if(!drag)return;let dx=e.clientX-drag.x,dy=e.clientY-drag.y;camera.ortho=false;camera.az=drag.az-dx*.009;camera.el=Math.max(exploring?-1.45:-.05,Math.min(1.54,drag.el+dy*.009));if(exploring)center=sub(drag.eye,[Math.cos(camera.el)*Math.sin(camera.az),Math.sin(camera.el),Math.cos(camera.el)*Math.cos(camera.az)]);draw()};canvas.onpointerup=canvas.onpointercancel=()=>drag=null;
+canvas.addEventListener('wheel',e=>{e.preventDefault();if(exploring){center=add(center,mul([-Math.sin(camera.az),0,-Math.cos(camera.az)],-e.deltaY*.012))}else camera.r=Math.max(.5,Math.min(300,camera.r*Math.exp(e.deltaY*.001)));draw()},{passive:false});
+addEventListener('keydown',e=>{if(!exploring||e.target?.matches?.('input,textarea,select,[contenteditable=true]')||e.ctrlKey||e.metaKey||e.altKey)return;const k=e.key.toLowerCase(),f=[-Math.sin(camera.az),0,-Math.cos(camera.az)],r=[Math.cos(camera.az),0,-Math.sin(camera.az)],d={w:f,arrowup:f,s:mul(f,-1),arrowdown:mul(f,-1),d:r,arrowright:r,a:mul(r,-1),arrowleft:mul(r,-1),q:[0,-1,0],e:[0,1,0]}[k];if(d){e.preventDefault();center=add(center,mul(d,e.shiftKey?3:0.8));draw()}});
+async function refresh(){ $('refresh').disabled=true;try{const obj=await loadModel();if(typeof obj.revision!=='string'||!obj.model||!Array.isArray(obj.model.faces)||!obj.model.faces.length)throw Error('不正なモデル');if(obj.revision===revision){message('最新版です');return}const m=validateModel(obj.model), key=geometryKey(m);const oldTextures=new Map(textures);try{for(const [id,url] of Object.entries(m.custom||{})){if(!/^data:image\/(png|jpeg|webp);base64,/.test(url))throw Error('素材形式');await loadTexture(id,url)}}catch(e){if(gl)for(const [id,t] of textures)if(oldTextures.get(id)!==t)gl.deleteTexture(t);textures=oldTextures;throw e}if(gl)for(const [id,t] of oldTextures)if(textures.get(id)!==t)gl.deleteTexture(t);faces=m.faces;$('exteriorOnly').hidden=!faces.some(f=>!isSite(f)&&f.layer!=='interior');selected=-1;if(revision===null||key!==currentGeometry){setExplore(false);setCut(false);setExteriorOnly(m.faces.some(f=>f.layer!=='interior'));setBackground(true);camera={...m.camera};center=[...m.center];siteVisible=true;fitView(true)}currentGeometry=key;$('interior').hidden=!m.faces.some(f=>f.layer==='interior');revision=obj.revision;$('revision').textContent=modelLabel(m)+'・'+faces.length+'面 | '+revision.slice(0,12);draw();message('表示更新済み・'+faces.length+'面（未確定部位あり）')}catch(e){message('更新失敗：'+(e.message||'読込エラー')+'／直前の表示を維持',true)}finally{$('refresh').disabled=false;$('exportPng').disabled=!faces.length||savingPng;refreshDone()}}
+let savingPng=false;
+$('exportPng').onclick=()=>{
+ if(savingPng||!faces.length)return;
+ savingPng=true;$('exportPng').disabled=true;
+ const finish=(label,error=false)=>{
+  savingPng=false;$('exportPng').disabled=!faces.length||$('refresh').disabled;
+  message(label,error);
+ };
+ try{
+  const w=canvas.width,h=canvas.height,scale=1920/Math.max(w,h);
+  const width=Math.max(1,Math.round(w*scale)),height=Math.max(1,Math.round(h*scale));
+  // Render current camera and toggles at matching aspect ratio; no header/footer in canvas.
+  draw(false,[width,height]);
+  if(gl&&(gl.drawingBufferWidth!==width||gl.drawingBufferHeight!==height))throw Error('この端末で画像サイズを確保できません');
+  canvas.toBlob(blob=>{
+   if(!blob){finish('PNGの書き出しに失敗しました',true);return}
+   try{
+    const a=document.createElement('a'),url=URL.createObjectURL(blob);
+    a.href=url;a.download='JWW_パース.png';a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);
+    finish('PNGを保存しました（'+width+' × '+height+' px）');
+   }catch(e){finish('PNG保存に失敗：'+(e.message||'ダウンロードエラー'),true)}
+  },'image/png');
+ }catch(e){finish('PNG保存に失敗：'+(e.message||'描画エラー'),true)}
+ finally{draw()}
+};
+bindRefresh(refresh);new ResizeObserver(()=>draw()).observe(canvas);refresh();
+</script></body></html>
